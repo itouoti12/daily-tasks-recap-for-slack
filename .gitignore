@@ -1,0 +1,24 @@
+# --- Secrets (NEVER commit) -------------------------------------------------
+# Contains GitHub PAT, Slack webhook URL, and optionally an Anthropic API key.
+config.json
+
+# --- Runtime artifacts ------------------------------------------------------
+daily_report.log
+launchd.out.log
+launchd.err.log
+
+# --- Python --------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.pyo
+
+# --- macOS noise ---------------------------------------------------------
+.DS_Store
+
+# --- Personal launchd plist ------------------------------------------------
+# Your local plist bakes in $HOME, the absolute repo path, and (optionally) a
+# personal label like `com.<your-name>.daily-report`. Keep all variants out of
+# the repo; commit only the .example template.
+com.daily-report.plist
+com.*.daily-report.plist
+!com.daily-report.plist.example
