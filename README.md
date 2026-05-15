@@ -6,8 +6,9 @@ Every weekday at **16:50 local time**, this script:
 
 1. Reads today's GitHub activity for the configured user (PRs merged, PRs opened, issues, comments, commits) through the GitHub REST API.
 2. Enriches each item via the `gh` CLI with full bodies, labels, change stats, and the bodies of any issues those PRs reference.
-3. Sends the structured activity to a local LLM (`codex` CLI by default) that rewrites it as a CEO-friendly "Today:" list, translating technical work into business outcomes and tagging in-flight items with `ongoing:`.
-4. Posts the result to your Slack DM via an incoming webhook.
+3. Optionally pulls your Slack messages from today via `search.messages` (requires a User OAuth Token) so the report can also cover non-coding work — decisions, discussions, async reviews.
+4. Sends the structured activity to a local LLM (`codex` CLI by default) that rewrites it as a CEO-friendly "Today:" list, translating technical work into business outcomes and tagging in-flight items with `ongoing:`.
+5. Posts the result to your Slack DM via an incoming webhook.
 
 If the LLM step is unavailable, the script falls back to a mechanical formatter that lists each PR / issue / commit verbatim with Markdown links.
 
@@ -73,10 +74,66 @@ Keys:
 | `github_user`  | yes | Your GitHub login. |
 | `slack_webhook_url` | yes | Incoming webhook URL. |
 | `slack_channel` | yes | Channel/DM ID the webhook should post to. For DMs use the `D...` ID. |
+| `slack_user_token` | no | User OAuth Token (`xoxp-...`) with scopes `search:read` and `users:read`. When set, today's own Slack messages are added to the LLM context. See "Optional: include your Slack messages" below. |
+| `sources` | no | Which activity sources to pull. Array of `"github"` and/or `"slack"`. Defaults to `["github", "slack"]` (both). Set to e.g. `["github"]` to disable Slack messages permanently. |
 | `llm_backend`  | no  | `"codex"` (default if `codex` is installed), `"anthropic"`, or `"none"`. |
 | `anthropic_api_key` | conditional | Required only if `llm_backend = "anthropic"`. |
 
 The file should be `chmod 600` (`setup.sh` enforces this).
+
+---
+
+## Optional: include your Slack messages
+
+By default the report covers GitHub activity only. You can additionally pull today's own Slack messages — useful for capturing decisions, design discussions, async reviews, and any other non-coding work that lives in Slack but never shows up in a PR.
+
+This requires a Slack **User OAuth Token** (a token that acts on your behalf, not a bot token), with the scopes `search:read` and `users:read`. Set up:
+
+1. Go to https://api.slack.com/apps and sign in to the same workspace as your DM destination.
+2. Click **Create New App** → **From scratch**. Name it e.g. `Daily Report Reader`, pick your workspace, click **Create App**.
+   - If you already have a Slack app for your incoming webhook, you can reuse it instead of creating a new one.
+3. In the left sidebar click **OAuth & Permissions**.
+4. Scroll down to the **Scopes** section. Below the *Bot Token Scopes* you will find a separate *User Token Scopes* section.
+5. Under **User Token Scopes** click **Add an OAuth Scope** and add:
+   - `search:read`
+   - `users:read`
+6. Scroll back to the top of the **OAuth & Permissions** page and click the green **Install to Workspace** button (or **Reinstall to Workspace** if you reused an existing app). Approve the consent screen.
+7. After install, a new **User OAuth Token** appears at the top of the page, starting with `xoxp-`. Copy it.
+8. Add it to `config.json`:
+   ```json
+   {
+     ...
+     "slack_user_token": "xoxp-...",
+     "sources": ["github", "slack"]
+   }
+   ```
+9. Run `python3 daily_report.py --dry-run` to verify. The log should show `Slack: fetched N messages for YYYY-MM-DD`.
+
+### Limiting which sources are used
+
+- `"sources": ["github", "slack"]` (or omit the key entirely) — use both. **Default.**
+- `"sources": ["github"]` — GitHub only. Slack messages are never fetched even if a token is set.
+- `"sources": ["slack"]` — Slack only. GitHub fetch is skipped entirely.
+
+You can also override per run from the CLI:
+
+```bash
+# Skip Slack just for this run
+python3 daily_report.py --no-slack --dry-run
+
+# Skip GitHub just for this run
+python3 daily_report.py --no-github --dry-run
+```
+
+The CLI flags subtract from whatever `sources` resolves to in config; they never re-enable a source the config disabled.
+
+### Security notes for the Slack token
+
+The User OAuth Token (`xoxp-...`) acts on your behalf and can read everything you can read in Slack. Treat it like a password.
+
+- Keep it only in `config.json` (already gitignored, already `chmod 600`).
+- To rotate: revisit your Slack app → **OAuth & Permissions** → **Reinstall to Workspace**. The previous token is then invalidated; paste the new one into `config.json`.
+- To stop using Slack as a source: set `"sources": ["github"]` and remove the token from `config.json`.
 
 ---
 
@@ -136,6 +193,10 @@ Run these from inside the repo directory (`$REPO`):
 
 # Preview using the mechanical formatter only (no LLM)
 /usr/bin/python3 ./daily_report.py --dry-run --no-llm
+
+# Preview using only one source for this run
+/usr/bin/python3 ./daily_report.py --dry-run --no-slack
+/usr/bin/python3 ./daily_report.py --dry-run --no-github
 
 # Send a real post right now (e.g. for testing the Slack integration end-to-end)
 /usr/bin/python3 ./daily_report.py
@@ -259,6 +320,7 @@ The script always reports on TODAY based on the local clock. To regenerate a pas
 
 ## Security notes
 
-- `config.json` contains your GitHub PAT and Slack webhook URL. It is `chmod 600` and gitignored. Never commit it.
+- `config.json` contains your GitHub PAT, Slack webhook URL, and (optionally) a Slack User OAuth Token. It is `chmod 600` and gitignored. Never commit it.
+- The Slack User OAuth Token (`xoxp-...`) acts on your behalf and can read everything you can read in Slack. Treat it like a password. Rotate via the Slack app dashboard → Reinstall to Workspace.
 - The launchd plist contains your `$HOME` path and is gitignored by default. Generate it locally per the instructions above.
 - The Anthropic API key, if used, is only read on each script run; rotating it is just an edit to `config.json`.

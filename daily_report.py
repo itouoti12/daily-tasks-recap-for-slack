@@ -16,6 +16,11 @@ Config: reads ./config.json (same directory as this script)
     "slack_webhook_url": "https://hooks.slack.com/services/T.../B.../...",
     "slack_channel":     "Dxxxxxxxxx",
 
+    // Optional. If present, search.messages is called with `from:@me on:TODAY`
+    // and the user's own Slack messages are added to the LLM context so the
+    // daily report can also cover non-coding work (decisions, discussions).
+    "slack_user_token":  "xoxp-...",
+
     // LLM rewrite backend. One of: "codex", "anthropic", "none".
     // Defaults to "codex" if a codex CLI is available, else "anthropic" if
     // anthropic_api_key is set, else "none".
@@ -26,9 +31,16 @@ Config: reads ./config.json (same directory as this script)
   }
 
 CLI flags:
-  --dry-run    Print the post to stdout instead of sending to Slack.
-  --test       Prefix the post with [TEST]. Still posts to Slack unless --dry-run.
-  --no-llm     Skip the LLM rewrite entirely.
+  --dry-run     Print the post to stdout instead of sending to Slack.
+  --test        Prefix the post with [TEST]. Still posts to Slack unless --dry-run.
+  --no-llm      Skip the LLM rewrite entirely.
+  --no-github   Skip GitHub fetching this run (overrides config.sources).
+  --no-slack    Skip Slack message fetching this run (overrides config.sources).
+
+Config:
+  "sources": ["github", "slack"]    # default if missing — use both
+  "sources": ["github"]             # GitHub only
+  "sources": ["slack"]              # Slack only
 
 The launchd schedule fires at exactly 16:50 Mon–Fri (America/Toronto).
 """
@@ -63,6 +75,36 @@ def log(msg: str) -> None:
             f.write(line + "\n")
     except Exception:
         pass
+
+
+def log_block(title: str, body: str) -> None:
+    """Display a multi-line block for verification when running interactively.
+
+    Intentionally does NOT write to daily_report.log — these blocks are noisy
+    and useful only for manual confirmation. Skipped entirely under launchd
+    (no TTY), so the run stays quiet in unattended mode.
+    """
+    if not sys.stdout.isatty():
+        return
+    ts = _dt.datetime.now(TZ).isoformat(timespec="seconds")
+    print(f"[{ts}] ----- BEGIN {title} -----", flush=True)
+    print(body, flush=True)
+    print(f"[{ts}] ----- END   {title} -----", flush=True)
+
+
+def log_summary_counts(act: dict) -> None:
+    """One-line tally of each source category for at-a-glance scanning."""
+    parts = [
+        f"GitHub: merged={len(act.get('prs_merged') or [])}",
+        f"opened={len(act.get('prs_opened') or [])}",
+        f"reviewed={len(act.get('prs_reviewed') or [])}",
+        f"issues_opened={len(act.get('issues_opened') or [])}",
+        f"commented={len(act.get('issue_comments') or [])}",
+        f"commits={len(act.get('commits') or [])}",
+        f"linked_issues={len(act.get('linked_issues') or [])}",
+        f"| Slack messages={len(act.get('slack_messages') or [])}",
+    ]
+    log("source counts: " + ", ".join(parts))
 
 
 def load_config() -> dict:
@@ -399,6 +441,68 @@ def enrich_with_gh(act: dict, max_items_per_kind: int = 10,
     return act
 
 
+# ---------- Slack: fetch today's own messages ----------
+
+def fetch_today_slack_messages(token: str, max_total: int = 80) -> list[dict]:
+    """Use search.messages to pull today's messages authored by the user.
+
+    Returns a list of dicts: {channel_id, channel_name, channel_kind, text, ts, permalink}.
+    Returns [] (and logs) on failure rather than raising — Slack context is
+    best-effort, not required.
+    """
+    today_str = _dt.datetime.now(TZ).strftime("%Y-%m-%d")
+    query = f"from:@me on:{today_str}"
+    headers = {"Authorization": f"Bearer {token}"}
+
+    all_matches: list[dict] = []
+    page = 1
+    while True:
+        params = urllib.parse.urlencode({
+            "query":    query,
+            "count":    50,
+            "page":     page,
+            "sort":     "timestamp",
+            "sort_dir": "asc",
+        })
+        url = f"https://slack.com/api/search.messages?{params}"
+        status, data = http_json(url, headers, timeout=20)
+        if status != 200 or not isinstance(data, dict) or not data.get("ok"):
+            log(f"Slack search failed (page {page}): status={status} "
+                f"resp={(data if isinstance(data, dict) else str(data))[:300]!r}")
+            break
+        messages = (data.get("messages") or {})
+        batch = messages.get("matches") or []
+        all_matches.extend(batch)
+        if len(all_matches) >= max_total:
+            all_matches = all_matches[:max_total]
+            break
+        pagination = messages.get("pagination") or {}
+        if page >= pagination.get("page_count", page):
+            break
+        page += 1
+
+    out: list[dict] = []
+    for m in all_matches:
+        ch = m.get("channel") or {}
+        kind = "channel"
+        if ch.get("is_im"):
+            kind = "DM"
+        elif ch.get("is_mpim"):
+            kind = "group DM"
+        elif ch.get("is_private"):
+            kind = "private channel"
+        out.append({
+            "channel_id":   ch.get("id"),
+            "channel_name": ch.get("name") or "(direct message)",
+            "channel_kind": kind,
+            "text":         m.get("text") or "",
+            "ts":           m.get("ts"),
+            "permalink":    m.get("permalink"),
+        })
+    log(f"Slack: fetched {len(out)} messages for {today_str}")
+    return out
+
+
 # ---------- summarisation ----------
 
 def short_repo(full: str) -> str:
@@ -575,6 +679,24 @@ def serialize_activity_for_llm(act: dict) -> str:
                 out.append(f"    - …and {len(commits)-12} more")
         out.append("")
 
+    # Slack messages I authored today — non-coding work signal
+    if act.get("slack_messages"):
+        by_ch: dict[str, list[dict]] = defaultdict(list)
+        for m in act["slack_messages"]:
+            label = f"{m['channel_kind']}: {m['channel_name']}"
+            by_ch[label].append(m)
+        out.append("### My Slack messages today (decisions, discussions, non-coding work)")
+        for label, msgs in by_ch.items():
+            out.append(f"- {label} ({len(msgs)} messages):")
+            for m in msgs[:10]:
+                txt = (m["text"] or "").replace("\n", " ").strip()
+                txt = _truncate(txt, 280)
+                if txt:
+                    out.append(f"    - {txt}")
+            if len(msgs) > 10:
+                out.append(f"    - …and {len(msgs)-10} more")
+        out.append("")
+
     # Linked issues — extra context about issues today's PRs reference
     if act.get("linked_issues"):
         out.append("### Linked issues (referenced by today's PRs / comments)")
@@ -600,13 +722,15 @@ def serialize_activity_for_llm(act: dict) -> str:
     return "\n".join(out).rstrip()
 
 
-LLM_SYSTEM_PROMPT = """You convert today's GitHub activity into a daily report aimed at a NON-ENGINEERING reader — specifically the CEO. Your job is to translate today's technical work into a clear, business-oriented "what I worked on today" list.
+LLM_SYSTEM_PROMPT = """You convert today's GitHub and Slack activity into a daily report aimed at a NON-ENGINEERING reader — specifically the CEO. Your job is to translate today's work (technical AND discussion-based) into a clear, business-oriented "what I worked on today" list.
 
-AUDIENCE: A founder / CEO who understands the product but not the code. They care about: what's shipping, what's getting fixed, what's safer or faster, what's still in progress.
+AUDIENCE: A founder / CEO who understands the product but not the code. They care about: what's shipping, what's getting fixed, what's safer or faster, what's still in progress, and what decisions / discussions happened.
 
 ONLY DESCRIBE WORK FROM TODAY:
-- Report ONLY on PRs, issues, comments, and commits that show up in the input as today's activity.
+- Report ONLY on PRs, issues, comments, commits, and Slack messages that show up in the input as today's activity.
 - The input may include a "Linked issues" section — those are issues that today's PRs or comments REFERENCE. Use them ONLY for context (to understand WHY today's work was done). Do NOT list a linked issue as its own item unless the user actually touched it today.
+- The input may include a "My Slack messages today" section — these capture non-coding work (decisions, design discussions, async reviews, planning, meetings recapped in writing). Combine these with the GitHub signals into a unified picture of today.
+- IGNORE Slack noise: pure reactions, one-word replies ("ok", "thanks", "lol"), social chatter ("good morning"), short questions to others, status pings. Only surface Slack content that represents real work or a real decision/discussion the user drove or contributed to.
 - Do NOT mention anything from a backlog, roadmap, or "ongoing" item the user did not actually touch today.
 
 OUTPUT RULES (follow exactly):
@@ -620,6 +744,10 @@ OUTPUT RULES (follow exactly):
       → "Tightened access controls on the AI news database to prevent unauthorized data access"
     - Instead of "Refactored waitForBatchCompletion to async poll cycle"
       → "Reworked how we wait for batch jobs to finish so it survives long-running tasks without hanging"
+- For SLACK messages, summarise the topic or decision, not the literal text. Drop user mentions like `<@U12345>` and channel refs like `<#C12345>` — describe the conversation naturally.
+    - Instead of "wrote 6 messages in #ai-pipeline about the batch timeout"
+      → "Discussed and aligned with the team on how to handle long-running AI batch timeouts"
+    - Instead of literally quoting messages, paraphrase the takeaway.
 - When a piece of TODAY'S work is clearly still in flight (PR opened but not merged today, commit body says "still need to test tomorrow", etc.), tag it inline with the word "ongoing:" — e.g. `- ongoing: reworking the SnapTrade onboarding flow to handle disconnected portfolios more reliably`.
 - GROUP related items: a PR + its commits + comments on the same thread are ONE bullet, not three. Use PR bodies (and the Linked issues section for context) to understand what's connected.
 - DO NOT include PR or issue numbers or links in your output. Do not write things like "(see [#470](...))", "[#440](...)", "PR #471", or "issue #440". Skip them entirely. The reader does not want to click GitHub links — they want plain-English status.
@@ -774,6 +902,8 @@ def main() -> int:
     test_mode = "--test" in sys.argv
     dry_run = "--dry-run" in sys.argv
     no_llm = "--no-llm" in sys.argv
+    cli_no_github = "--no-github" in sys.argv
+    cli_no_slack = "--no-slack" in sys.argv
 
     cfg = load_config()
     gh_token = cfg["github_token"]
@@ -789,22 +919,63 @@ def main() -> int:
         else:
             backend_pref = "none"
 
-    log(f"fetching GitHub activity for {gh_user}")
+    # Resolve enabled sources: config.sources (default both) minus CLI overrides
+    configured_sources = cfg.get("sources")
+    if configured_sources is None:
+        enabled_sources = {"github", "slack"}
+    else:
+        enabled_sources = {str(s).strip().lower() for s in configured_sources}
+    if cli_no_github:
+        enabled_sources.discard("github")
+    if cli_no_slack:
+        enabled_sources.discard("slack")
+    if not enabled_sources:
+        log("no sources enabled — nothing to report. exiting.")
+        return 1
+    log(f"enabled sources: {sorted(enabled_sources)}")
+
+    # Empty activity skeleton (each branch below may populate it)
+    act: dict = {
+        "prs_merged": [], "prs_opened": [], "prs_reviewed": [],
+        "issues_opened": [], "issue_comments": [], "commits": [],
+        "repos_touched": set(), "linked_issues": [], "slack_messages": [],
+    }
+
     try:
-        act = fetch_today_activity(gh_token, gh_user)
-        # Enrich with PR/issue bodies, commit details, assigned issues
-        if _which("gh"):
-            try:
-                act = enrich_with_gh(act)
-            except Exception as e:
-                log(f"gh enrichment failed (continuing without): {e}")
+        if "github" in enabled_sources:
+            log(f"fetching GitHub activity for {gh_user}")
+            act = fetch_today_activity(gh_token, gh_user)
+            # Enrich with PR/issue bodies, commit details, linked issues
+            if _which("gh"):
+                try:
+                    act = enrich_with_gh(act)
+                except Exception as e:
+                    log(f"gh enrichment failed (continuing without): {e}")
+                    act.setdefault("linked_issues", [])
+            else:
+                log("gh CLI not available — skipping enrichment")
                 act.setdefault("linked_issues", [])
+            act.setdefault("slack_messages", [])
         else:
-            log("gh CLI not available — skipping enrichment")
-            act.setdefault("linked_issues", [])
+            log("GitHub source disabled — skipping")
+
+        if "slack" in enabled_sources:
+            slack_user_token = cfg.get("slack_user_token") or ""
+            if slack_user_token and slack_user_token.startswith("xoxp-"):
+                try:
+                    act["slack_messages"] = fetch_today_slack_messages(slack_user_token)
+                except Exception as e:
+                    log(f"Slack message fetch failed (continuing without): {e}")
+                    act["slack_messages"] = []
+            else:
+                log("Slack source enabled but no valid slack_user_token in config — skipping")
+                act["slack_messages"] = []
+        else:
+            log("Slack source disabled — skipping")
+            act["slack_messages"] = []
     except Exception as e:
-        log(f"GitHub fetch error: {e}")
-        msg = f":warning: GitHub fetch failed: {e}"
+        log(f"source fetch error: {e}")
+        msg = f":warning: Daily report — source fetch failed: {e}"
         if dry_run:
             print("\n--- DRY RUN: would have posted ---")
             print(msg)
@@ -813,13 +984,18 @@ def main() -> int:
         slack_post(sl_webhook, sl_dest, msg)
         return 1
 
+    # Always serialize the activity so we can record exactly what the final
+    # output is derived from, regardless of which formatter we end up using.
+    raw_summary = serialize_activity_for_llm(act)
+    log_summary_counts(act)
+    log_block("SOURCES (raw activity used for today's report)", raw_summary)
+
     use_llm = backend_pref != "none" and not no_llm
     backend_used = "mechanical"
     text: str
 
     if use_llm:
-        raw_summary = serialize_activity_for_llm(act)
-        log(f"raw activity ({len(raw_summary)} chars) -> LLM backend={backend_pref}")
+        log(f"sending {len(raw_summary)} chars of sources -> LLM backend={backend_pref}")
         try:
             text, backend_used = llm_rewrite(cfg, raw_summary)
             # Strip stray code fences a model might add
@@ -838,6 +1014,9 @@ def main() -> int:
             text = "Today:\n\n- No GitHub activity today."
         else:
             text = "Today:\n\n" + "\n".join(f"- {b}" for b in bullets)
+
+    # Record the final post text we're about to send.
+    log_block("FINAL POST TEXT", text)
 
     if test_mode:
         text = "[TEST]\n" + text
