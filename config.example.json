@@ -1,6 +1,7 @@
 {
   "github_token":      "ghp_REPLACE_WITH_YOUR_PAT",
   "github_user":       "your-github-login",
+  "github_org":        "your-org-name",
   "slack_webhook_url": "https://hooks.slack.com/services/T.../B.../...",
   "slack_channel":     "Dxxxxxxxxx",
 
@@ -8,6 +9,7 @@
 
   "sources":           ["github", "slack"],
 
-  "llm_backend":       "codex",
-  "anthropic_api_key": "sk-ant-ONLY_NEEDED_IF_llm_backend_IS_anthropic"
+  "llm_backend":       ["codex", "gemini"],
+  "anthropic_api_key": "sk-ant-ONLY_NEEDED_IF_llm_backend_INCLUDES_anthropic",
+  "gemini_api_key":    "AIza_ONLY_NEEDED_IF_llm_backend_INCLUDES_gemini"
 }

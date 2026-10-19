@@ -13,6 +13,9 @@ Config: reads ./config.json (same directory as this script)
   {
     "github_token":      "ghp_...",
     "github_user":       "your-github-login",
+    "github_org":        "your-org-name",  // optional: restrict GitHub activity
+                                           //           to this org (string or
+                                           //           list). Omit for all repos.
     "slack_webhook_url": "https://hooks.slack.com/services/T.../B.../...",
     "slack_channel":     "Dxxxxxxxxx",
 
@@ -21,13 +24,16 @@ Config: reads ./config.json (same directory as this script)
     // daily report can also cover non-coding work (decisions, discussions).
     "slack_user_token":  "xoxp-...",
 
-    // LLM rewrite backend. One of: "codex", "anthropic", "none".
-    // Defaults to "codex" if a codex CLI is available, else "anthropic" if
-    // anthropic_api_key is set, else "none".
-    "llm_backend":       "codex",
+    // LLM rewrite backend(s): "codex", "anthropic", "gemini", or "none".
+    // A list is a fallback chain — each backend is tried in order until one
+    // succeeds (e.g. ["codex", "gemini"]). Defaults to "codex" if a codex CLI
+    // is available, else "anthropic"/"gemini" if the matching key is set,
+    // else "none".
+    "llm_backend":       ["codex", "gemini"],
 
-    // Only used when llm_backend = "anthropic"
-    "anthropic_api_key": "sk-ant-..."
+    // Only used when the chain includes "anthropic" / "gemini"
+    "anthropic_api_key": "sk-ant-...",
+    "gemini_api_key":    "AIza..."
   }
 
 CLI flags:
@@ -144,8 +150,34 @@ def gh_headers(token: str) -> dict:
     }
 
 
-def fetch_today_activity(token: str, user: str) -> dict:
-    """Returns dict with lists for commits, prs_opened, prs_merged, prs_reviewed, issues_opened, issue_comments."""
+def _normalize_orgs(org_cfg) -> list[str]:
+    """Accept a string, list, or None; return a lowercased list (may be empty)."""
+    if not org_cfg:
+        return []
+    if isinstance(org_cfg, str):
+        return [org_cfg.strip().lower()] if org_cfg.strip() else []
+    if isinstance(org_cfg, list):
+        return [str(o).strip().lower() for o in org_cfg if str(o).strip()]
+    return []
+
+
+def _repo_in_orgs(repo_full: str, orgs: list[str]) -> bool:
+    """`repo_full` looks like 'owner/name'. Returns True if `orgs` is empty
+    (no filter) or if the repo's owner matches one of the orgs."""
+    if not orgs:
+        return True
+    owner = repo_full.split("/", 1)[0].lower() if "/" in repo_full else ""
+    return owner in orgs
+
+
+def fetch_today_activity(token: str, user: str, orgs: list[str] | None = None) -> dict:
+    """Returns dict with lists for commits, prs_opened, prs_merged, prs_reviewed, issues_opened, issue_comments.
+
+    If `orgs` is non-empty, activity is restricted to repos owned by one of
+    those GitHub orgs/users. GitHub search's `org:` qualifier ANDs together,
+    so multiple orgs are fetched as separate queries and merged.
+    """
+    orgs = orgs or []
     now_local = _dt.datetime.now(TZ)
     today_start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
     today_start_utc = today_start_local.astimezone(_dt.timezone.utc)
@@ -163,24 +195,41 @@ def fetch_today_activity(token: str, user: str) -> dict:
     # 1) Search API: PRs authored, updated today
     # Use search/issues which covers both issues and PRs
     today_str = today_start_local.strftime("%Y-%m-%d")
-    queries = {
+    base_queries = {
         "prs_authored":  f"author:{user}+type:pr+updated:>={today_str}",
         "issues_authored": f"author:{user}+type:issue+updated:>={today_str}",
         "prs_reviewed":  f"reviewed-by:{user}+type:pr+updated:>={today_str}",
         "issue_commented": f"commenter:{user}+updated:>={today_str}",
     }
-    for label, q in queries.items():
+    # Scope each query to the configured orgs. GitHub AND's multiple `org:`
+    # qualifiers together, so we fan out one search per org.
+    query_variants: list[tuple[str, str]] = []
+    for label, q in base_queries.items():
+        if orgs:
+            for o in orgs:
+                query_variants.append((label, f"{q}+org:{o}"))
+        else:
+            query_variants.append((label, q))
+
+    seen_search_keys: set[tuple[str, str, int]] = set()  # (label, repo, number)
+    for label, q in query_variants:
         url = f"https://api.github.com/search/issues?q={q}&per_page=50"
         status, data = http_json(url, gh_headers(token))
         if status != 200 or not isinstance(data, dict):
-            log(f"search {label} failed: {status} {data!r}")
+            log(f"search {label} ({q}) failed: {status} {data!r}")
             continue
         for item in data.get("items", []):
             updated = _dt.datetime.fromisoformat(item["updated_at"].replace("Z", "+00:00"))
             if updated < today_start_utc:
                 continue
             repo = "/".join(item["repository_url"].split("/")[-2:])
+            if not _repo_in_orgs(repo, orgs):
+                continue
             number = item["number"]
+            dedup_key = (label, repo, number)
+            if dedup_key in seen_search_keys:
+                continue
+            seen_search_keys.add(dedup_key)
             title = item["title"]
             html_url = item["html_url"]
             result["repos_touched"].add(repo)
@@ -223,6 +272,8 @@ def fetch_today_activity(token: str, user: str) -> dict:
                 break
             if ev.get("type") == "PushEvent":
                 repo = ev["repo"]["name"]
+                if not _repo_in_orgs(repo, orgs):
+                    continue
                 result["repos_touched"].add(repo)
                 for c in ev.get("payload", {}).get("commits", []) or []:
                     msg = (c.get("message") or "").splitlines()[0][:140]
@@ -739,7 +790,7 @@ OUTPUT RULES (follow exactly):
 - Each bullet describes ONE meaningful accomplishment from today, in plain English a non-engineer can understand.
 - TRANSLATE technical work into business meaning:
     - Instead of "Merged PR #471: fix(recap-config): strip trailing slash from RECAP_PAGE_BASE_URL"
-      → "Fixed a small URL bug so recap page links work correctly again"
+      → "Fixed a small URL bug so recap page links work correctly again (PR #471)"
     - Instead of "Added RLS policies to ai-news tables"
       → "Tightened access controls on the AI news database to prevent unauthorized data access"
     - Instead of "Refactored waitForBatchCompletion to async poll cycle"
@@ -750,7 +801,7 @@ OUTPUT RULES (follow exactly):
     - Instead of literally quoting messages, paraphrase the takeaway.
 - When a piece of TODAY'S work is clearly still in flight (PR opened but not merged today, commit body says "still need to test tomorrow", etc.), tag it inline with the word "ongoing:" — e.g. `- ongoing: reworking the SnapTrade onboarding flow to handle disconnected portfolios more reliably`.
 - GROUP related items: a PR + its commits + comments on the same thread are ONE bullet, not three. Use PR bodies (and the Linked issues section for context) to understand what's connected.
-- DO NOT include PR or issue numbers or links in your output. Do not write things like "(see [#470](...))", "[#440](...)", "PR #471", or "issue #440". Skip them entirely. The reader does not want to click GitHub links — they want plain-English status.
+- SOURCE REFERENCES: when a bullet is based on GitHub activity, append the reference(s) in plain text at the END of the bullet, like `(PR #471)`, `(Issue #440)`, or `(PR #471, Issue #440)` for multiple. Do NOT use Markdown links or URLs — plain `PR #XXX` / `Issue #XXX` text only. Bullets based purely on Slack conversations get NO reference suffix.
 - Use sub-bullets (4-space indent + `- `) only when ONE thread of today's work has multiple noteworthy aspects worth calling out separately to the CEO.
 - Be specific about the product area (e.g. "SnapTrade onboarding", "AI news pipeline", "recap pages") when the input makes it clear. Skip code-level terms like RLS, refactor, async, polling, state machine UNLESS you have rephrased them in business terms.
 - Aim for ~12–30 words per bullet. Concise but informative.
@@ -787,11 +838,44 @@ def llm_rewrite_anthropic(api_key: str, raw_summary: str) -> str:
     return text
 
 
+def llm_rewrite_gemini(api_key: str, raw_summary: str) -> str:
+    """Call the Gemini API to rewrite raw activity into a polished report."""
+    url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+           "gemini-2.5-flash:generateContent")
+    headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+    }
+    body = json.dumps({
+        "systemInstruction": {"parts": [{"text": LLM_SYSTEM_PROMPT}]},
+        "contents": [{
+            "role": "user",
+            "parts": [{"text": f"Raw GitHub activity for today:\n\n{raw_summary}\n\n"
+                               "Produce the daily standup report now."}],
+        }],
+        # thinkingBudget 0: 2.5 models spend maxOutputTokens on thinking otherwise
+        "generationConfig": {"maxOutputTokens": 1024,
+                             "thinkingConfig": {"thinkingBudget": 0}},
+    }).encode("utf-8")
+    status, data = http_json(url, headers, method="POST", body=body, timeout=60)
+    if status != 200 or not isinstance(data, dict):
+        raise RuntimeError(f"Gemini API failed: status={status} resp={data!r}")
+    try:
+        parts = data["candidates"][0]["content"]["parts"]
+    except (KeyError, IndexError, TypeError):
+        parts = []
+    text = "".join(p.get("text", "") for p in parts).strip()
+    if not text:
+        raise RuntimeError(f"Gemini API returned empty content: {data!r}")
+    return text
+
+
 def _which(cmd: str) -> str | None:
     """Look up `cmd` in PATH plus common Homebrew locations launchd may not see."""
     extra = [
         "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin",
         f"{os.path.expanduser('~')}/.local/bin",
+        "/Applications/Codex.app/Contents/Resources",
     ]
     paths = os.environ.get("PATH", "").split(":") + extra
     for d in paths:
@@ -854,29 +938,48 @@ def llm_rewrite_codex(raw_summary: str, codex_path: str | None = None) -> str:
             pass
 
 
+def resolve_backends(cfg: dict) -> list[str]:
+    """Normalize config llm_backend (string or list) into a fallback chain."""
+    raw = cfg.get("llm_backend")
+    if isinstance(raw, str):
+        raw = [raw]
+    backends = [str(b).strip().lower() for b in (raw or []) if str(b).strip()]
+    if backends:
+        return backends
+    # auto-detect
+    if _which("codex"):
+        return ["codex"]
+    if cfg.get("anthropic_api_key"):
+        return ["anthropic"]
+    if cfg.get("gemini_api_key"):
+        return ["gemini"]
+    return ["none"]
+
+
 def llm_rewrite(cfg: dict, raw_summary: str) -> tuple[str, str]:
-    """Dispatch to the configured LLM backend. Returns (text, backend_name)."""
-    backend = (cfg.get("llm_backend") or "").strip().lower()
-
-    if not backend:
-        # auto-detect
-        if _which("codex"):
-            backend = "codex"
-        elif cfg.get("anthropic_api_key"):
-            backend = "anthropic"
-        else:
-            backend = "none"
-
-    if backend == "codex":
-        return llm_rewrite_codex(raw_summary), "codex"
-    if backend == "anthropic":
-        key = cfg.get("anthropic_api_key") or ""
-        if not key:
-            raise RuntimeError("llm_backend=anthropic but no anthropic_api_key set")
-        return llm_rewrite_anthropic(key, raw_summary), "anthropic"
-    if backend == "none":
-        raise RuntimeError("llm_backend=none — caller should fall back to mechanical")
-    raise RuntimeError(f"unknown llm_backend: {backend!r}")
+    """Try each configured LLM backend in order. Returns (text, backend_name)."""
+    last_err: Exception = RuntimeError("no LLM backend configured")
+    for backend in resolve_backends(cfg):
+        try:
+            if backend == "codex":
+                return llm_rewrite_codex(raw_summary), "codex"
+            if backend == "anthropic":
+                key = cfg.get("anthropic_api_key") or ""
+                if not key:
+                    raise RuntimeError("llm_backend=anthropic but no anthropic_api_key set")
+                return llm_rewrite_anthropic(key, raw_summary), "anthropic"
+            if backend == "gemini":
+                key = cfg.get("gemini_api_key") or ""
+                if not key:
+                    raise RuntimeError("llm_backend=gemini but no gemini_api_key set")
+                return llm_rewrite_gemini(key, raw_summary), "gemini"
+            if backend == "none":
+                raise RuntimeError("llm_backend=none — caller should fall back to mechanical")
+            raise RuntimeError(f"unknown llm_backend: {backend!r}")
+        except Exception as e:
+            last_err = e
+            log(f"LLM backend {backend} failed: {e}")
+    raise last_err
 
 
 # ---------- Slack ----------
@@ -896,6 +999,48 @@ def slack_post(webhook_url: str, channel: str, text: str,
     return {"status": status, "resp": data}
 
 
+def _build_ref_url_map(act: dict) -> dict[tuple[str, int], str]:
+    """Map ('pr'|'issue', number) -> html URL from today's activity.
+    Numbers that resolve to more than one URL (same number in two repos)
+    are dropped so we never link to the wrong item.
+    """
+    urls: dict[tuple[str, int], set[str]] = defaultdict(set)
+    for key, kind in (("prs_merged", "pr"), ("prs_opened", "pr"),
+                      ("prs_reviewed", "pr"), ("issues_opened", "issue"),
+                      ("issue_comments", "issue")):
+        for item in act.get(key, []):
+            _, n, _, u = item[:4]
+            if n and u:
+                urls[(kind, int(n))].add(u)
+    for li in act.get("linked_issues", []):
+        n, u = li.get("number"), li.get("url")
+        if n and u:
+            urls[("issue", int(n))].add(u)
+    return {k: next(iter(v)) for k, v in urls.items() if len(v) == 1}
+
+
+def linkify_refs(text: str, act: dict) -> str:
+    """Wrap plain `PR #123` / `Issue #45` mentions in Slack's <url|label>
+    link syntax when the number matches one of today's activity items.
+    Unknown numbers are left as plain text.
+    """
+    ref_urls = _build_ref_url_map(act)
+    if not ref_urls:
+        return text
+
+    def _sub(m: re.Match) -> str:
+        kind = "pr" if m.group(1).lower() == "pr" else "issue"
+        n = int(m.group(2))
+        # Fall back to the other kind: the LLM may call a PR an issue
+        # (and issue_comments can sit on PRs), but the number still
+        # identifies exactly one of today's items.
+        other = "issue" if kind == "pr" else "pr"
+        url = ref_urls.get((kind, n)) or ref_urls.get((other, n))
+        return f"<{url}|{m.group(0)}>" if url else m.group(0)
+
+    return re.sub(r"\b(PR|Issue)\s+#(\d+)\b", _sub, text, flags=re.IGNORECASE)
+
+
 # ---------- main ----------
 
 def main() -> int:
@@ -908,16 +1053,10 @@ def main() -> int:
     cfg = load_config()
     gh_token = cfg["github_token"]
     gh_user = cfg["github_user"]
+    gh_orgs = _normalize_orgs(cfg.get("github_org"))
     sl_webhook = cfg["slack_webhook_url"]
     sl_dest = cfg["slack_channel"]
-    backend_pref = (cfg.get("llm_backend") or "").strip().lower()
-    if not backend_pref:
-        if _which("codex"):
-            backend_pref = "codex"
-        elif cfg.get("anthropic_api_key"):
-            backend_pref = "anthropic"
-        else:
-            backend_pref = "none"
+    backends = resolve_backends(cfg)
 
     # Resolve enabled sources: config.sources (default both) minus CLI overrides
     configured_sources = cfg.get("sources")
@@ -943,8 +1082,11 @@ def main() -> int:
 
     try:
         if "github" in enabled_sources:
-            log(f"fetching GitHub activity for {gh_user}")
-            act = fetch_today_activity(gh_token, gh_user)
+            if gh_orgs:
+                log(f"fetching GitHub activity for {gh_user} (orgs: {gh_orgs})")
+            else:
+                log(f"fetching GitHub activity for {gh_user} (all repos — no org filter)")
+            act = fetch_today_activity(gh_token, gh_user, gh_orgs)
             # Enrich with PR/issue bodies, commit details, linked issues
             if _which("gh"):
                 try:
@@ -990,12 +1132,12 @@ def main() -> int:
     log_summary_counts(act)
     log_block("SOURCES (raw activity used for today's report)", raw_summary)
 
-    use_llm = backend_pref != "none" and not no_llm
+    use_llm = backends != ["none"] and not no_llm
     backend_used = "mechanical"
     text: str
 
     if use_llm:
-        log(f"sending {len(raw_summary)} chars of sources -> LLM backend={backend_pref}")
+        log(f"sending {len(raw_summary)} chars of sources -> LLM backends={backends}")
         try:
             text, backend_used = llm_rewrite(cfg, raw_summary)
             # Strip stray code fences a model might add
@@ -1004,8 +1146,10 @@ def main() -> int:
                                   if not line.strip().startswith("```")).strip()
             # Force hyphen bullets — Slack treats `*` as bold, not as a list.
             text = re.sub(r"(?m)^(\s*)\* ", r"\1- ", text)
+            # Turn `PR #123` / `Issue #45` mentions into Slack links.
+            text = linkify_refs(text, act)
         except Exception as e:
-            log(f"LLM rewrite ({backend_pref}) failed, falling back to mechanical: {e}")
+            log(f"all LLM backends {backends} failed, falling back to mechanical: {e}")
             use_llm = False
 
     if not use_llm:

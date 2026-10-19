@@ -35,7 +35,7 @@
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:__HOME__/.local/bin:/usr/bin:/bin</string>
+    <string>/opt/homebrew/bin:/usr/local/bin:__HOME__/.local/bin:/Applications/Codex.app/Contents/Resources:/usr/bin:/bin</string>
     <key>HOME</key>
     <string>__HOME__</string>
   </dict>

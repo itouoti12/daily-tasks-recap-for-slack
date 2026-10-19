@@ -4,10 +4,11 @@ Automated daily standup posted to your Slack DM, generated from your GitHub acti
 
 Every weekday at **16:50 local time**, this script:
 
-1. Reads today's GitHub activity for the configured user (PRs merged, PRs opened, issues, comments, commits) through the GitHub REST API.
+1. Reads today's GitHub activity for the configured user (PRs merged, PRs opened, issues, comments, commits) through the GitHub REST API. Optionally restricted to one or more GitHub orgs via `github_org`.
 2. Enriches each item via the `gh` CLI with full bodies, labels, change stats, and the bodies of any issues those PRs reference.
 3. Optionally pulls your Slack messages from today via `search.messages` (requires a User OAuth Token) so the report can also cover non-coding work — decisions, discussions, async reviews.
-4. Sends the structured activity to a local LLM (`codex` CLI by default) that rewrites it as a CEO-friendly "Today:" list, translating technical work into business outcomes and tagging in-flight items with `ongoing:`.
+4. Sends the structured activity to an LLM (`codex` CLI by default) that rewrites it as a CEO-friendly "Today:" list, translating technical work into business outcomes and tagging in-flight items with `ongoing:`. Each GitHub-derived bullet ends with a plain-text reference such as `(PR #471)`, which the script turns into a Slack link back to the PR or issue.
+   `llm_backend` accepts a **list** — the backends are tried in order until one succeeds (e.g. `["codex", "gemini"]`), so a backend outage does not cost you the report.
 5. Posts the result to your Slack DM via an incoming webhook.
 
 If the LLM step is unavailable, the script falls back to a mechanical formatter that lists each PR / issue / commit verbatim with Markdown links.
@@ -20,7 +21,8 @@ These must already be installed and configured on your Mac:
 
 - **Python 3.10+** — `/usr/bin/python3` is fine.
 - **`gh` CLI** — must be authenticated (`gh auth status` should succeed).
-- **`codex` CLI** — must be logged in (`codex login`). Optional: if missing, set `"llm_backend": "anthropic"` and provide `"anthropic_api_key"` instead, or set `"llm_backend": "none"` to use the mechanical formatter.
+- **`codex` CLI** — must be logged in (`codex login`). Optional: if missing, set `"llm_backend": "anthropic"` or `"gemini"` and provide the matching API key instead, or set `"llm_backend": "none"` to use the mechanical formatter.
+  The Codex desktop app ships its CLI at `/Applications/Codex.app/Contents/Resources`; that path is already on the plist's `PATH` and in the script's own lookup list.
 - **A Slack incoming webhook URL** — created in your workspace, scoped to post into your DM (channel ID like `D...`).
 - **A GitHub Personal Access Token** — `repo`, `read:user`, `read:org` scopes. Stored in `config.json`.
 
@@ -60,9 +62,11 @@ $REPO/
    {
      "github_token":      "ghp_xxxxxxxxxxxxxxxxxxxx",
      "github_user":       "your-github-login",
+     "github_org":        "your-org-name",
      "slack_webhook_url": "https://hooks.slack.com/services/T.../B.../...",
      "slack_channel":     "Dxxxxxxxxx",
-     "llm_backend":       "codex"
+     "llm_backend":       ["codex", "gemini"],
+     "gemini_api_key":    "AIza..."
    }
    ```
 
@@ -72,12 +76,14 @@ Keys:
 |---|---|---|
 | `github_token` | yes | GitHub PAT (`ghp_...`). Used to fetch your activity from the GitHub REST API. |
 | `github_user`  | yes | Your GitHub login. |
+| `github_org`   | no  | Restrict activity to repos owned by this org. String or list (`["org-a", "org-b"]`). Omit to include every repo you touched, including personal ones. |
 | `slack_webhook_url` | yes | Incoming webhook URL. |
 | `slack_channel` | yes | Channel/DM ID the webhook should post to. For DMs use the `D...` ID. |
 | `slack_user_token` | no | User OAuth Token (`xoxp-...`) with scopes `search:read` and `users:read`. When set, today's own Slack messages are added to the LLM context. See "Optional: include your Slack messages" below. |
 | `sources` | no | Which activity sources to pull. Array of `"github"` and/or `"slack"`. Defaults to `["github", "slack"]` (both). Set to e.g. `["github"]` to disable Slack messages permanently. |
-| `llm_backend`  | no  | `"codex"` (default if `codex` is installed), `"anthropic"`, or `"none"`. |
-| `anthropic_api_key` | conditional | Required only if `llm_backend = "anthropic"`. |
+| `llm_backend`  | no  | `"codex"`, `"anthropic"`, `"gemini"`, `"none"`, or a **list** of them tried in order as a fallback chain (e.g. `["codex", "gemini"]`). Default: `"codex"` if the CLI is installed, else whichever API key is set, else `"none"`. |
+| `anthropic_api_key` | conditional | Required only if the chain includes `"anthropic"`. |
+| `gemini_api_key` | conditional | Required only if the chain includes `"gemini"`. Uses `gemini-2.5-flash`. |
 
 The file should be `chmod 600` (`setup.sh` enforces this).
 
@@ -251,7 +257,9 @@ LLM_SYSTEM_PROMPT = """You convert today's GitHub activity into a daily report..
 
 Edit this string and the next run picks it up immediately. No reinstall needed.
 
-The mechanical fallback (used when `llm_backend = "none"` or the LLM call fails) is produced by `build_bullets()` further down in the same file.
+The mechanical fallback (used when `llm_backend = "none"` or **every** backend in the chain fails) is produced by `build_bullets()` further down in the same file.
+
+Source references (`PR #471`, `Issue #440`) are emitted as plain text by the LLM, then rewritten into Slack links by `linkify_refs()`. A number that matches two different repos from today is deliberately left unlinked rather than risk pointing at the wrong item.
 
 ---
 
@@ -261,7 +269,7 @@ The mechanical fallback (used when `llm_backend = "none"` or the LLM call fails)
 2. Replace the `github_token` value in `config.json`.
 3. Done — the script reads the file on every run, so the next execution picks up the new token.
 
-The same pattern applies to rotating the Slack webhook URL or the Anthropic API key.
+The same pattern applies to rotating the Slack webhook URL, the Anthropic API key, or the Gemini API key.
 
 ---
 
@@ -295,8 +303,14 @@ The script directory itself can stay; the launchd job is the only "installed" pi
 **"`gh` CLI not available — skipping enrichment"**
 The script falls back to the basic GitHub REST API data. Posts still go out, just with less context for the LLM. Run `gh auth status` to verify your local install.
 
-**"codex exec failed (rc=...)"**
-Usually a `codex` auth or network issue. The script automatically falls back to the mechanical formatter, so the post still goes out. Run `codex exec "test"` interactively to verify codex is working.
+**"LLM backend codex failed: ..."**
+One backend died; the script moves on to the next one in the `llm_backend` chain and logs which one actually produced the post (`posting to Slack channel ... (backend=gemini)`). Only if *all* of them fail does it fall back to the mechanical formatter. Run `codex exec "test"` interactively to verify codex itself.
+
+**"The 'gpt-5.x' model is not supported when using Codex with a ChatGPT account"**
+The `codex` CLI defaults to a model your plan cannot reach. Either pin a supported model in your codex config, or rely on the fallback chain (`"llm_backend": ["codex", "gemini"]`).
+
+**Report covers repos from another org**
+Set `github_org` in `config.json`. GitHub's search API ANDs multiple `org:` qualifiers together, so the script issues one query per org and merges the results — a list works as expected.
 
 **"GitHub fetch failed"**
 The script posts a `:warning: GitHub fetch failed: ...` message to Slack so you know something broke. Most common cause: the PAT has expired — rotate it.
